@@ -40,7 +40,8 @@ const idb = (() => {
   return { get: k => tx('readonly', s => s.get(k)), set: (k, v) => tx('readwrite', s => s.put(v, k)), del: k => tx('readwrite', s => s.delete(k)) };
 })();
 const DEFAULTS = () => ({ v: 1, pos: { c: 0, p: 0 }, done: {}, days: {}, words: [], concurrentFail: false,
-  settings: { goal: 3, rate: 0.9, voice: '', micMode: 'auto', hide: false, tap: 'sentence', reminder: '20:00' } });
+  natReady: {}, natOffered: false,
+  settings: { goal: 3, rate: 0.9, voice: '', engine: 'phone', natVoice: 'siwis', micMode: 'auto', hide: false, tap: 'sentence', reminder: '20:00' } });
 let S = DEFAULTS(), B = null, TODAY = C.dkey(new Date());
 const migrate = s => { const d = DEFAULTS(); return !s || typeof s !== 'object' ? d : { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } }; };
 let saveT;
@@ -125,18 +126,84 @@ const tts = { voices: [], token: 0, playing: false, idx: 0, cb: null };
 function loadVoices() {
   if (!synth) return;
   const all = synth.getVoices(); tts.any = all.length;
-  tts.voices = all.filter(v => /^fr/i.test(v.lang)).sort((a, b) => (/fr[-_]FR/i.test(b.lang) - /fr[-_]FR/i.test(a.lang)) || (b.localService - a.localService));
+  tts.voices = all.filter(v => /^fr/i.test(v.lang)).sort((a, b) => voiceScore(b) - voiceScore(a));
 }
+// Phones ship several French voices of very different quality; the better ones usually say so in their name.
+const voiceScore = v => (/premium|enhanced|natural|neural|wavenet|online|siri/i.test(v.name) ? 4 : 0) + (/google/i.test(v.name) ? 2 : 0) + (/fr[-_]FR/i.test(v.lang) ? 1 : 0) - (/compact|espeak/i.test(v.name + v.voiceURI) ? 3 : 0);
 if (synth) { loadVoices(); if (synth.addEventListener) synth.addEventListener('voiceschanged', () => { loadVoices(); if (reader) reader.voiceNote(); }); }
-const curVoice = () => tts.voices.find(v => v.voiceURI === S.settings.voice) || tts.voices[0] || null;
+const curVoice = () => tts.voices.find(v => v.voiceURI === S.settings.voice) || (!navigator.onLine && tts.voices.find(v => v.localService !== false)) || tts.voices[0] || null;
 function voiceState() { if (!synth) return 'none'; if (!tts.voices.length) return tts.any ? 'nofr' : 'unknown'; return 'ok'; }
 function utter(text, rate) {
   const u = new SpeechSynthesisUtterance(text.replace(/[\n]+/g, ' ')); const v = curVoice();
   u.lang = v ? v.lang : 'fr-FR'; if (v) { try { u.voice = v; } catch (e) { /* the language alone will pick a voice */ } } u.rate = rate; return u;
 }
-function ttsStop() { tts.token++; tts.playing = false; if (synth) synth.cancel(); if (tts.cb) tts.cb({ type: 'stop' }); }
-// Speaks a list of text pieces in order. cb gets {type:'start'|'word'|'end'|'done'|'stop'|'error', i, char}.
+function ttsStop() { tts.token++; tts.playing = false; if (synth) synth.cancel(); if (nat.el) { try { nat.el.pause(); } catch (e) { /* idle */ } } if (nat.wake) { nat.wake(); nat.wake = null; } if (tts.cb) tts.cb({ type: 'stop' }); }
+
+/* ---- natural voice: a neural French voice computed on the phone (see voice-worker.js) ---- */
+const NAT = { siwis: 'Natural voice · woman', tom: 'Natural voice · man' };
+const nat = { w: null, el: null, cache: new Map(), wait: new Map(), loads: new Map(), id: 0, status: '', failed: false, onStatus: null, unlocked: false };
+const natOn = () => S.settings.engine === 'natural' && !nat.failed && !!window.Worker;
+function wavURL(pcm, rate) {
+  const v = new DataView(new ArrayBuffer(44 + pcm.length * 2)), str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) { const x = Math.max(-1, Math.min(1, pcm[i])); v.setInt16(44 + i * 2, x < 0 ? x * 32768 : x * 32767, true); }
+  return URL.createObjectURL(new Blob([v.buffer], { type: 'audio/wav' }));
+}
+function natStatus(t) { nat.status = t; if (nat.onStatus) nat.onStatus(t); if (reader) reader.voiceNote(); }
+function natFail(msg) {
+  for (const w of nat.wait.values()) w.rej(new Error(msg)); nat.wait.clear(); for (const l of nat.loads.values()) l.rej(new Error(msg)); nat.loads.clear(); natStatus('');
+}
+function natWorker() {
+  if (nat.w) return nat.w;
+  const w = nat.w = new Worker('voice-worker.js');
+  w.onmessage = e => { const m = e.data;
+    if (m.type === 'progress') natStatus(m.starting ? 'Starting the voice…' : `Downloading the voice… ${Math.min(99, Math.round(100 * m.got / m.total))}%`);
+    else if (m.type === 'audio') { natStatus(''); if (nat.cache.size > 90) { const k = nat.cache.keys().next().value; URL.revokeObjectURL(nat.cache.get(k)); nat.cache.delete(k); } const url = wavURL(m.pcm, m.rate); nat.cache.set(m.key, url); const wt = nat.wait.get(m.key); if (wt) { nat.wait.delete(m.key); wt.res(url); } }
+    else if (m.type === 'ready') { natStatus(''); S.natReady[m.voice] = true; save(); const l = nat.loads.get(m.voice); if (l) { nat.loads.delete(m.voice); l.res(); } }
+    else if (m.type === 'cancelled') { /* superseded by a newer request */ }
+    else if (m.type === 'error') natFail(m.message); };
+  w.onerror = e => { natFail(e.message || 'The voice engine stopped.'); try { w.terminate(); } catch (x) { /* gone */ } nat.w = null; };
+  return w;
+}
+function natLoad(voice) { return new Promise((res, rej) => { nat.loads.set(voice, { res, rej }); natWorker().postMessage({ cmd: 'load', id: ++nat.id, voice }); }); }
+// Returns one promise per text; asks the worker only for the ones not made yet.
+function natGet(texts) {
+  const voice = S.settings.natVoice, need = [], keys = [];
+  const out = texts.map(t => { const key = voice + '|' + t; if (nat.cache.has(key)) return Promise.resolve(nat.cache.get(key)); if (nat.wait.has(key)) return nat.wait.get(key).p;
+    let res, rej; const p = new Promise((a, b) => { res = a; rej = b; }); p.catch(() => {}); nat.wait.set(key, { p, res, rej }); need.push(t); keys.push(key); return p; });
+  if (need.length) natWorker().postMessage({ cmd: 'synth', id: ++nat.id, voice, texts: need, keys });
+  return out;
+}
+function natCancel() { if (!nat.w || !nat.wait.size) return; nat.w.postMessage({ cmd: 'cancel' }); for (const w of nat.wait.values()) w.rej(new Error('cancelled')); nat.wait.clear(); }
+function speakNatural(pieces, rate, cb, from) {
+  ttsStop(); const tk = ++tts.token; tts.cb = cb; tts.playing = true; tts.idx = from;
+  const el = nat.el || (nat.el = new Audio());
+  // phones only let audio start from a tap, so start a silent clip now and reuse the same player later
+  if (!nat.unlocked) { nat.unlocked = true; el.src = wavURL(new Float32Array(1200), 22050); el.play().catch(() => {}); }
+  const texts = pieces.slice(from).map(t => t.replace(/\n+/g, ' ').trim());
+  // something new was asked for: it goes ahead of anything still being prepared
+  if (texts.some(t => { const k = S.settings.natVoice + '|' + t; return !nat.cache.has(k) && !nat.wait.has(k); })) natCancel();
+  const proms = natGet(texts);
+  (async () => {
+    try {
+      for (let i = from; i < pieces.length; i++) {
+        cb({ type: 'wait', i });
+        const url = await proms[i - from]; if (tk !== tts.token) return;
+        el.pause(); el.src = url; el.playbackRate = rate; el.preservesPitch = true;
+        tts.idx = i; cb({ type: 'start', i });
+        await el.play();
+        await new Promise((res, rej) => { el.onended = res; el.onerror = () => rej(new Error('audio')); nat.wake = res;
+          el.ontimeupdate = () => { if (tk === tts.token && el.duration) cb({ type: 'word', i, char: Math.floor(Math.min(0.999, Math.max(0, (el.currentTime - 0.12) / Math.max(0.2, el.duration - 0.3))) * pieces[i].length) }); }; });
+        if (tk !== tts.token) return;
+        cb({ type: 'end', i }); if (i < pieces.length - 1) { await sleep(240); if (tk !== tts.token) return; }
+      }
+      tts.playing = false; cb({ type: 'done' });
+    } catch (e) { if (tk !== tts.token) return; tts.playing = false; cb({ type: 'error', error: 'natural', message: String(e && e.message || e) }); }
+  })();
+}
+// Speaks a list of text pieces in order. cb gets {type:'start'|'word'|'end'|'done'|'stop'|'wait'|'error', i, char}.
 function speak(pieces, rate, cb, from = 0) {
+  if (natOn()) return speakNatural(pieces, rate, cb, from);
   if (!synth) { toast('This browser cannot read aloud.'); return; }
   ttsStop(); const tk = ++tts.token; tts.cb = cb; tts.playing = true; tts.idx = from;
   setTimeout(() => {
@@ -247,11 +314,17 @@ function openReader() {
   function mark(si, wi) { sentEls.forEach((e, i) => e.classList.toggle('now', i === si)); wordEls.forEach((e, i) => e.classList.toggle('cur', i === wi)); }
   const onSpeak = e => {
     if (e.type === 'start') { st.sIdx = e.i; mark(e.i, -1); if (!st.playing) { st.playing = true; drawPlay(); } }
-    else if (e.type === 'word') { const at = sents[e.i].start + e.char; mark(e.i, toks.findIndex(t => t.start <= at && at < t.end)); }
+    else if (e.type === 'word') mark(e.i, tokAt(e.i, e.char));
     else if (e.type === 'done') { st.playing = false; st.pausedAt = 0; st.engaged = true; mark(-1, -1); drawPlay(); }
     else if (e.type === 'stop') { st.playing = false; mark(-1, -1); drawPlay(); }
-    else if (e.type === 'error') { st.playing = false; mark(-1, -1); drawPlay(); toast(navigator.onLine ? 'The voice stopped unexpectedly. Try another voice.' : 'This voice needs internet. Choose another voice or reconnect.'); }
+    else if (e.type === 'error') { st.playing = false; mark(-1, -1); drawPlay(); voiceError(e); }
   };
+  // the word being spoken: the last word of that sentence starting at or before the position
+  function tokAt(si, char) { const at = sents[si].start + char; let k = -1; for (let i = 0; i < toks.length; i++) { if (toks[i].start < sents[si].start) continue; if (toks[i].start > at || toks[i].start >= sents[si].end) break; k = i; } return k; }
+  function voiceError(e) {
+    if (e.error === 'natural') { if (/cancelled/.test(e.message)) return; S.settings.engine = 'phone'; nat.failed = /download|fetch|network/i.test(e.message) ? false : true; save(); voiceNote(); return toast(/download|fetch|network/i.test(e.message) ? 'The natural voice needs internet for its first download. Using the phone voice for now.' : 'The natural voice could not run on this phone. Switched to the phone voice.', 6000); }
+    toast(navigator.onLine ? 'The voice stopped unexpectedly. Try another voice.' : 'This voice needs internet. Choose another voice or reconnect.');
+  }
   function play(from) { speak(pieces(), S.settings.rate, onSpeak, from); st.playing = true; drawPlay(); }
   function togglePlay() { if (st.playing) { st.pausedAt = Math.max(0, tts.idx); ttsStop(); } else play(st.pausedAt || 0); }
   function drawPlay() { playB.replaceChildren(icon(st.playing ? 'pause' : 'play', true)); playB.setAttribute('aria-label', st.playing ? 'Pause' : 'Play'); }
@@ -259,7 +332,7 @@ function openReader() {
     if (st.markMode) return;
     if (S.settings.tap !== 'sentence') return;
     st.pausedAt = 0; st.engaged = true;
-    speak([pieces()[si]], S.settings.rate, e => { if (e.type === 'start') mark(si, -1); else if (e.type === 'word') { const at = sents[si].start + e.char; mark(si, toks.findIndex(t => t.start <= at && at < t.end)); } else if (e.type !== 'end') { st.playing = false; mark(-1, -1); drawPlay(); } });
+    speak([pieces()[si]], S.settings.rate, e => { if (e.type === 'start') mark(si, -1); else if (e.type === 'word') mark(si, tokAt(si, e.char)); else if (e.type === 'error') { st.playing = false; mark(-1, -1); drawPlay(); voiceError(e); } else if (e.type !== 'end' && e.type !== 'wait') { st.playing = false; mark(-1, -1); drawPlay(); } });
     st.playing = true; drawPlay();
   }
   function tapWord(k, si) {
@@ -275,8 +348,14 @@ function openReader() {
     if (vs === 'none') msg = 'This browser cannot read text aloud. Listening is not available here.';
     else if (vs === 'nofr') msg = 'No French voice is installed on this device. Add a French voice in your phone settings (Text to speech), then reopen the app. Until then the pronunciation may be wrong.';
     else if (v && v.localService === false && !navigator.onLine) msg = 'The selected voice needs internet and you are offline. Choose another voice with the voice button.';
-    voiceNoteEl.replaceChildren(msg ? h('div', { class: 'note warn' }, msg) : '');
+    if (natOn()) msg = null;
+    const kids = [];
+    if (nat.status) kids.push(h('div', { class: 'note', id: 'natstatus' }, nat.status));
+    if (msg) kids.push(h('div', { class: 'note warn' }, msg));
+    if (!natOn() && !S.natOffered && window.Worker) kids.push(h('div', { class: 'note', id: 'natoffer' }, h('b', {}, 'Does the voice sound robotic? '), 'There is a more natural French voice you can download once (63 MB). ', h('button', { class: 'linkbtn', onclick: voiceSheet }, 'Choose a voice'), ' ', h('button', { class: 'linkbtn', style: 'color:var(--mist)', onclick: () => { S.natOffered = true; save(); voiceNote(); } }, 'Not now')));
+    voiceNoteEl.replaceChildren(...kids);
   }
+  const warm = () => { if (natOn() && S.natReady[S.settings.natVoice]) natGet(pieces().map(t => t.replace(/\n+/g, ' ').trim())); };
   function drawHead() { const c = chap(); headT.replaceChildren(h('b', {}, c.title), h('span', { class: 'small muted' }, `Paragraph ${S.pos.p + 1} of ${c.passages.length}` + (S.done[passage().id] ? ' · done' : ''))); }
   function drawEye() { paper.classList.toggle('veiled', S.settings.hide); eyeB.replaceChildren(icon(S.settings.hide ? 'eyeoff' : 'eye')); eyeB.classList.toggle('on', S.settings.hide); eyeB.setAttribute('aria-label', S.settings.hide ? 'Show the text' : 'Hide the text'); $('#veilnote', paper).hidden = !S.settings.hide; }
   function drawMic() {
@@ -333,7 +412,7 @@ function openReader() {
     below.replaceChildren(...kids);
     if (kids.length) below.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
-  function go(dc, dp) { stopAll(); st.micState = 'idle'; S.pos = { c: dc, p: dp }; clampPos(); save(); st.engaged = false; st.pausedAt = 0; build(); clearResult(); drawHead(); drawMic(); voiceNote(); $('#overlay').scrollTop = 0; }
+  function go(dc, dp) { stopAll(); natCancel(); st.micState = 'idle'; S.pos = { c: dc, p: dp }; clampPos(); save(); st.engaged = false; st.pausedAt = 0; build(); clearResult(); drawHead(); drawMic(); voiceNote(); warm(); $('#overlay').scrollTop = 0; }
   function next() {
     const p = passage();
     if (st.engaged && !S.done[p.id]) {
@@ -377,14 +456,32 @@ function openReader() {
       h('button', { class: 'btn wide ghost', id: 'ed-del', onclick: () => openSheet(sheetHead('Delete this paragraph?'), h('p', { class: 'muted' }, 'Use this for stray lines such as a title page or a caption. It only removes it from the app.'), h('div', { class: 'row' }, h('button', { class: 'btn ghost grow', onclick: closeSheet }, 'Cancel'), h('button', { class: 'btn grow', id: 'ed-del-yes', onclick: () => { c.passages.splice(i, 1); if (!c.passages.length) { B.chapters.splice(S.pos.c, 1); S.pos = { c: Math.min(S.pos.c, B.chapters.length - 1), p: 0 }; } if (!B.chapters.length) { B = null; idb.del('book'); closeSheet(); return closeOverlay(); } apply(); } }, 'Delete'))) }, 'Delete this paragraph'));
   }
   function voiceSheet() {
-    loadVoices(); const vs = voiceState(), cur = curVoice();
+    loadVoices(); stopAll(); const vs = voiceState(), cur = curVoice();
+    const natList = h('div', { class: 'list' });
+    const drawNat = () => natList.replaceChildren(...Object.keys(NAT).map(k => {
+      const on = natOn() && S.settings.natVoice === k, ready = !!S.natReady[k];
+      const sub = h('span', { class: 'small muted' }, ready ? 'Downloaded. Works offline.' : '63 MB download, once. Then it works offline.');
+      const pick = async () => {
+        nat.failed = false; nat.onStatus = t => { if (t) sub.textContent = t; };
+        try {
+          sub.textContent = 'Preparing…'; await natLoad(k);
+          S.settings.engine = 'natural'; S.settings.natVoice = k; S.natOffered = true; save(); nat.onStatus = null; closeSheet(); voiceNote(); warm();
+          speak(['Bonjour ! Je vais lire avec vous.'], S.settings.rate, () => {});
+        } catch (e) { nat.onStatus = null; sub.textContent = navigator.onLine ? 'This voice could not be started on this phone: ' + (e.message || e) : 'You are offline. Connect once to download this voice.'; }
+      };
+      return h('button', { class: 'item', id: 'nat-' + k, onclick: pick }, h('div', { class: 'row between' }, h('b', {}, NAT[k]), on ? h('span', { class: 'chip' }, 'selected') : !ready ? h('span', { class: 'chip' }, 'Download') : null), sub);
+    }));
+    drawNat();
     openSheet(sheetHead('Voice'),
-      vs === 'ok' ? h('div', { class: 'list' }, tts.voices.map(v => h('button', { class: 'item', onclick: () => { S.settings.voice = v.voiceURI; save(); closeSheet(); voiceNote(); speak(['Bonjour, je lis avec vous.'], S.settings.rate, () => {}); } },
-        h('div', { class: 'row between' }, h('b', {}, v.name), cur === v ? h('span', { class: 'chip' }, 'selected') : null), h('span', { class: 'small muted' }, v.lang + (v.localService === false ? ' · needs internet' : ' · works offline')))))
-        : h('div', { class: 'note warn' }, vs === 'none' ? 'This browser cannot read text aloud.' : vs === 'nofr' ? 'No French voice is installed on this device. Add one in your phone settings under Text to speech (Android) or Accessibility, Spoken Content, Voices (iPhone).' : 'The list of voices is not available yet. The app will still try to read in French. If you hear nothing, install a French voice in your phone settings.'));
+      h('h2', {}, 'Natural voices'), h('p', { class: 'small muted' }, 'A more human-sounding French voice, made on your phone. The first sentence of a paragraph can take a few seconds.'), window.Worker ? natList : h('div', { class: 'note warn' }, 'Not available in this browser.'),
+      h('h2', {}, 'Voices on this phone'),
+      vs === 'ok' ? h('div', { class: 'list' }, tts.voices.map(v => h('button', { class: 'item', onclick: () => { S.settings.engine = 'phone'; S.settings.voice = v.voiceURI; save(); closeSheet(); voiceNote(); speak(['Bonjour ! Je vais lire avec vous.'], S.settings.rate, () => {}); } },
+        h('div', { class: 'row between' }, h('b', {}, v.name), !natOn() && cur === v ? h('span', { class: 'chip' }, 'selected') : voiceScore(v) >= 4 ? h('span', { class: 'chip' }, 'better quality') : null), h('span', { class: 'small muted' }, v.lang + (v.localService === false ? ' · needs internet' : ' · works offline')))))
+        : h('div', { class: 'note warn' }, vs === 'none' ? 'This browser cannot read text aloud.' : vs === 'nofr' ? 'No French voice is installed on this device. Add one in your phone settings under Text to speech (Android) or Accessibility, Spoken Content, Voices (iPhone).' : 'The list of voices is not available yet. The app will still try to read in French. If you hear nothing, install a French voice in your phone settings.'),
+      h('p', { class: 'small muted' }, 'Phone voices come from your phone, not from this app. Better ones can be installed in the phone settings: on Android, Text-to-speech output, Google engine, install French voice data; on iPhone, Accessibility, Spoken Content, Voices, French, and pick an Enhanced or Premium voice.'));
   }
   reader = { voiceNote, micTick: drawMic, micPress };
-  build(); drawHead(); drawPlay(); drawEye(); drawMic(); voiceNote();
+  build(); drawHead(); drawPlay(); drawEye(); drawMic(); voiceNote(); warm();
 }
 
 /* ================= difficult words ================= */
@@ -475,7 +572,7 @@ function viewSettings() {
   out.push(h('div', { class: 'card' }, h('h2', {}, 'Backup'), h('p', { class: 'small muted' }, 'Everything lives on this phone only. Export a backup now and then.'),
     h('label', { class: 'row', for: 'bk-text' }, incl, h('span', {}, 'Include my text and my paragraph fixes')),
     h('div', { class: 'row' }, h('button', { class: 'btn ghost grow', id: 'export', onclick: () => { if (download(`mon-petit-atelier-${TODAY}.json`, 'application/json', JSON.stringify({ app: 'mon-petit-atelier', v: 1, exported: new Date().toISOString(), state: S, book: incl.checked ? B : null }))) toast('Backup saved to your downloads.'); } }, 'Export'), h('button', { class: 'btn ghost grow', onclick: () => imp.click() }, 'Import'), imp)));
-  out.push(h('div', { class: 'note' }, h('b', {}, 'What needs internet: '), 'checking your words with speech recognition (Chrome sends audio to Google to do it), and any voice marked "needs internet". Everything else works offline: the app, your text, listening with an offline voice, recording yourself and your progress.'));
+  out.push(h('div', { class: 'note' }, h('b', {}, 'What needs internet: '), 'checking your words with speech recognition (Chrome sends audio to Google to do it), the first download of a natural voice (63 MB, once), and any phone voice marked "needs internet". Everything else works offline: the app, your text, listening, recording yourself and your progress.'));
   return out;
 }
 async function importBackup(file) {

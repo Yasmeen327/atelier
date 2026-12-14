@@ -53,6 +53,8 @@ export function chapterHeading(t) {
     const k = m[1], n = roman(k.toUpperCase()) || (/^\d+$/.test(k) ? +k : ORD[k.toLowerCase()] || 0);
     if (n) return 'Chapitre ' + toRoman(n) + (m[2] ? ' · ' + m[2] : '');
   }
+  m = s.match(/^(premier|deuxième|troisième|quatrième|cinquième|sixième|septième|huitième|neuvième|dixième)\s+chapitre$/i);
+  if (m) return 'Chapitre ' + toRoman(['premier', 'deuxième', 'troisième', 'quatrième', 'cinquième', 'sixième', 'septième', 'huitième', 'neuvième', 'dixième'].indexOf(m[1].toLowerCase()) + 1);
   if (roman(s)) return 'Chapitre ' + s;
   return null;
 }
@@ -175,6 +177,8 @@ export function toPassages(chapters, { min = 12, max = 55 } = {}) {
     const push = () => { if (cur.length) { ps.push({ id: 'p' + (++seq), text: cur.join('\n') }); cur = []; n = 0; } };
     for (const u of units) { const w = wordCount(u); if (cur.length && n + w > max) push(); cur.push(u); n += w; if (n >= min) push(); }
     push();
+    // a very short last piece joins the one before it
+    for (let i = ps.length - 1; i > 0; i--) if (wordCount(ps[i].text) < 6 && wordCount(ps[i - 1].text) + wordCount(ps[i].text) <= max + 8) { ps[i - 1].text += '\n' + ps[i].text; ps.splice(i, 1); }
     return { title: ch.title || (ci === 0 ? 'Ouverture' : 'Partie ' + (ci + 1)), passages: ps };
   }).filter(c => c.passages.length);
   if (out.length === 1 && out[0].passages.length > 30) {

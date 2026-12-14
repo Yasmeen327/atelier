@@ -1,6 +1,8 @@
 // Keeps the app's own files on the phone so it opens offline.
+// The natural-voice engine files (voice-worker.js, ort-wasm-simd.wasm, piper_phonemize.*) are large,
+// so they are saved the first time they are used rather than at install.
 // The book text and progress are stored by the app itself (IndexedDB), never here.
-const SHELL = 'atelier-shell-v1';
+const SHELL = 'atelier-shell-v2';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'core.js', 'manifest.webmanifest', 'pdf.min.mjs', 'pdf.worker.min.mjs',
   'lora.woff2', 'lora-italic.woff2', 'nunito.woff2', 'icon-192.png', 'icon-512.png', 'maskable-512.png', 'apple-touch-icon.png'];
 self.addEventListener('install', e => {

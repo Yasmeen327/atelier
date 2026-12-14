@@ -19,10 +19,19 @@ The microphone only works on an https address, which GitHub Pages gives you.
 
 Then open the app, tap **Choose my PDF**, and allow the microphone the first time you tap the mic.
 
+## A more natural voice
+
+Phone voices can sound robotic. In the reader, tap **Voice** and choose a **Natural voice**.
+It downloads once (63 MB), then works offline. It is computed on your phone, so the first
+sentence of a paragraph can take a few seconds.
+
+Four of the files here belong to that voice engine: `voice-worker.js`, `ort-wasm-simd.wasm` (10 MB),
+`piper_phonemize.wasm` and `piper_phonemize.data` (18 MB). Upload them with the rest.
+
 ## What needs internet
 
 - Checking your words (speech recognition). In Chrome the audio is sent to Google for this.
-- Voices marked "needs internet" in the voice list.
+- Voices marked "needs internet" in the voice list, and the first download of a natural voice.
 
 Everything else works offline: the app, your saved text, listening with an offline French voice,
 recording yourself, your words and your progress.
@@ -35,4 +44,5 @@ recording yourself, your words and your progress.
 - **"No text found in this PDF":** the PDF is a scan (pictures of pages). Use an edition with real text.
 - **Updating the app:** upload the new files over the old ones. Your text and progress are kept.
 
-Built with PDF.js (Apache 2.0), Lora and Nunito fonts (SIL Open Font License).
+Built with PDF.js (Apache 2.0), Piper voices and espeak-ng phonemizer (MIT / GPL-3.0 for espeak-ng data),
+ONNX Runtime Web (MIT), Lora and Nunito fonts (SIL Open Font License).
